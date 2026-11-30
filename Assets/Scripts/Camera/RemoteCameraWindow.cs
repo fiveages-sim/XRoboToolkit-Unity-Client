@@ -126,7 +126,11 @@ public class RemoteCameraWindow : MonoBehaviour
         yield return null;
 
         JsonData cameraParam = new JsonData();
-        cameraParam["ip"] = Utils.GetLocalIPv4();
+        // Prefer USB (adb): PC pushes via forward to 127.0.0.1; else headset LAN IP.
+        string callbackHost = UsbAdbTeleop.PreferUsbEnabled
+            ? UsbAdbTeleop.LoopbackAddress
+            : string.Empty;
+        cameraParam["ip"] = UsbAdbTeleop.ResolveHeadsetCallbackIp(callbackHost);
         cameraParam["port"] = port;
         cameraParam["width"] = _resolutionWidth;
         cameraParam["height"] = _resolutionHeight;

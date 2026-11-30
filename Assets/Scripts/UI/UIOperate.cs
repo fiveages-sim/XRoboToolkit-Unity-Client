@@ -14,12 +14,23 @@ using UnityEngine.UI;
 
 public class UIOperate : MonoBehaviour
 {
+    private enum UsbLinkMode
+    {
+        None = 0,
+        /// <summary>Pico 4UE / enterprise USB share: 192.168.10.30 ↔ 192.168.10.40.</summary>
+        EnterpriseTether = 1,
+        /// <summary>Pico 4U / no tether permission: adb reverse → 127.0.0.1.</summary>
+        AdbReverse = 2
+    }
+
     private const string UsbTetheringLocalAddress = "192.168.10.30";
     private const string UsbTetheringClientAddress = "192.168.10.40";
+    private const string PreferUsbPrefsKey = "UIOperate.PreferUsb";
     private const float AutoConnectRetrySeconds = 2.0f;
     private const float UsbTetheringStatusIntervalSeconds = 3.0f;
     private const float LocalAddressProbeSeconds = 1.0f;
     private const int UsbAddressMissesBeforeRestart = 2;
+    private const int UsbTetherRecoveriesBeforeAdbFallback = 2;
 
     public Text SN;
     public Text LocalIP;
@@ -49,15 +60,21 @@ public class UIOperate : MonoBehaviour
 
     public Dropdown videoSourceDropdown;
 
+    /// <summary>True when Adb Prefer USB is checked (community / no USB tether).</summary>
+    public bool PreferUsbEnabled =>
+        _usbLinkMode == UsbLinkMode.AdbReverse && NetshareTog != null && NetshareTog.isOn;
+
     private bool _enterpriseServiceBound;
     private bool _usbNetworkingConfigured;
     private bool _usbNetworkingConfigurationInProgress;
     private bool _usbTetheringRecoveryInProgress;
+    private UsbLinkMode _usbLinkMode = UsbLinkMode.None;
     private float _nextAutoConnectTime;
     private float _nextUsbTetheringStatusTime;
     private float _nextLocalAddressProbeTime;
     private bool _usbLocalAddressPresent;
     private int _usbAddressMisses;
+    private int _usbTetherRecoveryCount;
 
     // Start is called before the first frame update
     private void Awake()
@@ -83,11 +100,23 @@ public class UIOperate : MonoBehaviour
         ReconnectBtn.onClick.AddListener(OnReconnectBtn);
         MotionTrackerConnectionCache.EnsureSubscribed();
         ApplyTrackingPanelState();
-        //The shared network function is only available on B-end devices.
-        NetshareTog.gameObject.SetActive(false);
         // Provisional unique SN until enterprise bind supplies EQUIPMENT_SN.
         // Avoid a shared "TestDevice" placeholder that collides across headsets.
         SetDeviceSN(BuildProvisionalDeviceSn());
+
+        // Same enterprise APK, SKU-split wired path (Quest-style on consumer 4U):
+        //   Pico 4U  → Prefer USB / 127.0.0.1 (adb reverse), toggle visible immediately
+        //   Pico 4UE → USB shared network 192.168.10.x after enterprise bind
+        if (!Utils.SupportsEnterpriseUsbTether())
+        {
+            EnableAdbUsbMode("consumer Pico 4U SKU");
+        }
+        else if (NetshareTog != null)
+        {
+            // B-end USB share: hidden until enterprise bind configures tether.
+            NetshareTog.gameObject.SetActive(false);
+        }
+
         bool intEnterprise = PXR_Enterprise.InitEnterpriseService();
         Debug.Log("---InitEnterpriseService :" + intEnterprise);
         PXR_Enterprise.BindEnterpriseService(OnBindEnterpriseService);
@@ -132,12 +161,19 @@ public class UIOperate : MonoBehaviour
 
     private void OnReconnectBtn()
     {
+        // Prefer USB (adb): Connect → 127.0.0.1 without Enter IP.
+        if (PreferUsbEnabled)
+        {
+            TcpConnect(UsbAdbTeleop.LoopbackAddress);
+            return;
+        }
+
         TcpHandler.Reconnect();
     }
 
     public void TcpConnect(string ip)
     {
-        TargetIP.text = "PC Service: " + ip;
+        TargetIP.text = FormatTargetIpLabel(ip);
         ReconnectBtn.gameObject.SetActive(true);
         if (ip == UsbTetheringClientAddress)
         {
@@ -152,7 +188,22 @@ public class UIOperate : MonoBehaviour
 
     public void ConnectSuccess()
     {
-        TargetIP.text = "PC Service: " + TcpHandler.GetTargetIP;
+        TargetIP.text = FormatTargetIpLabel(TcpHandler.GetTargetIP);
+    }
+
+    private static string FormatTargetIpLabel(string ip)
+    {
+        if (UsbAdbTeleop.IsLoopback(ip))
+        {
+            return "PC Service: " + UsbAdbTeleop.LoopbackAddress + " (USB)";
+        }
+
+        if (ip == UsbTetheringClientAddress)
+        {
+            return "PC Service: " + UsbTetheringClientAddress + " (USB tether)";
+        }
+
+        return "PC Service: " + ip;
     }
 
     private void OnBindEnterpriseService(bool bind)
@@ -160,20 +211,99 @@ public class UIOperate : MonoBehaviour
         Debug.Log("OnBindEnterpriseService " + bind);
         _enterpriseServiceBound = bind;
         EnterpriseCollectionRecorder.NotifyEnterpriseServiceBound(bind);
-        if (bind && !_usbNetworkingConfigured)
-        {
-            _usbNetworkingConfigured = true;
-            //The shared network function is only available on B-end devices.
-            NetshareTog.gameObject.SetActive(true);
-            _nextUsbTetheringStatusTime =
-                Time.realtimeSinceStartup + UsbTetheringStatusIntervalSeconds;
-            StartCoroutine(ConfigureUsbNetworking());
 
+        if (bind)
+        {
             string sn = PXR_Enterprise.StateGetDeviceInfo(SystemInfoEnum.EQUIPMENT_SN);
             if (!string.IsNullOrWhiteSpace(sn))
             {
                 SetDeviceSN(sn.Trim());
             }
+        }
+
+        // Consumer 4U already chose Quest Prefer USB in Awake — keep that path.
+        // Enterprise bind may still succeed for tracking/collection panels.
+        if (_usbLinkMode == UsbLinkMode.AdbReverse)
+        {
+            Debug.Log("USB link stays AdbReverse (Prefer USB); skip USB tether configure.");
+            return;
+        }
+
+        if (!bind)
+        {
+            // Unexpected on 4UE: fall back to Quest Prefer USB.
+            EnableAdbUsbMode("Enterprise service not bound");
+            return;
+        }
+
+        if (_usbNetworkingConfigured)
+        {
+            return;
+        }
+
+        _usbNetworkingConfigured = true;
+        if (NetshareTog != null)
+        {
+            NetshareTog.gameObject.SetActive(true);
+            ApplyNetshareToggleLabel(enterpriseTether: true);
+        }
+
+        _nextUsbTetheringStatusTime =
+            Time.realtimeSinceStartup + UsbTetheringStatusIntervalSeconds;
+        StartCoroutine(ConfigureUsbNetworking());
+    }
+
+    /// <summary>
+    /// Pico 4U (consumer): Quest-style Prefer USB → 127.0.0.1 (adb reverse).
+    /// Same enterprise APK; PC Service / Netshare UI matches Quest.
+    /// </summary>
+    private void EnableAdbUsbMode(string reason)
+    {
+        if (_usbLinkMode == UsbLinkMode.AdbReverse)
+        {
+            return;
+        }
+
+        Debug.LogWarning("USB link → AdbReverse (Prefer USB): " + reason);
+        _usbLinkMode = UsbLinkMode.AdbReverse;
+        _usbNetworkingConfigured = true;
+        _usbNetworkingConfigurationInProgress = false;
+        _usbTetheringRecoveryInProgress = false;
+        _usbTetherRecoveryCount = 0;
+
+        if (NetshareTog != null)
+        {
+            NetshareTog.gameObject.SetActive(true);
+            ApplyNetshareToggleLabel(enterpriseTether: false);
+            // Default Prefer USB on — same as Quest wired teleop.
+            bool preferUsb = PlayerPrefs.GetInt(PreferUsbPrefsKey, 1) == 1;
+            NetshareTog.SetIsOnWithoutNotify(preferUsb);
+        }
+
+        LogWindow.Info(
+            "Prefer USB (adb): " + reason + " → " +
+            UsbAdbTeleop.LoopbackAddress + " reverse tcp:" +
+            UsbAdbTeleop.PosePort + " / camera :" + UsbAdbTeleop.CameraCommandPort +
+            " + forward :" + UsbAdbTeleop.CameraVideoPort + ".");
+
+        _nextAutoConnectTime = 0f;
+    }
+
+    private void ApplyNetshareToggleLabel(bool enterpriseTether)
+    {
+        if (NetshareTog == null)
+        {
+            return;
+        }
+
+        string label = enterpriseTether
+            ? "Shared network (connect USB first)"
+            : "Prefer USB (adb reverse)";
+
+        Text uiText = NetshareTog.GetComponentInChildren<Text>(true);
+        if (uiText != null)
+        {
+            uiText.text = label;
         }
     }
 
@@ -206,6 +336,8 @@ public class UIOperate : MonoBehaviour
         {
             LogWindow.Error($"USB static IP configuration failed: result={result}");
             _usbNetworkingConfigurationInProgress = false;
+            // Pico 4U typically lacks USB-share permission → adb Prefer USB.
+            EnableAdbUsbMode("SetUsbTetheringStaticIP result=" + result);
             yield break;
         }
         if (result != 0)
@@ -245,17 +377,28 @@ public class UIOperate : MonoBehaviour
 
     private void FinishUsbNetworkingConfiguration()
     {
-        NetshareTog.SetIsOnWithoutNotify(true);
+        _usbLinkMode = UsbLinkMode.EnterpriseTether;
+        if (NetshareTog != null)
+        {
+            NetshareTog.SetIsOnWithoutNotify(true);
+        }
+
         _usbAddressMisses = 0;
+        _usbTetherRecoveryCount = 0;
         _nextAutoConnectTime = 0.0f;
         _nextUsbTetheringStatusTime =
             Time.realtimeSinceStartup + UsbTetheringStatusIntervalSeconds;
         _usbNetworkingConfigurationInProgress = false;
+        LogWindow.Info(
+            "USB tether ready: headset " + UsbTetheringLocalAddress +
+            " → PC " + UsbTetheringClientAddress);
     }
 
     private void EnsureUsbTetheringEnabled()
     {
-        if (!_enterpriseServiceBound || _usbTetheringRecoveryInProgress ||
+        if (_usbLinkMode != UsbLinkMode.EnterpriseTether ||
+            !_enterpriseServiceBound ||
+            _usbTetheringRecoveryInProgress ||
             Time.realtimeSinceStartup < _nextUsbTetheringStatusTime)
         {
             return;
@@ -285,7 +428,19 @@ public class UIOperate : MonoBehaviour
     private IEnumerator RestartUsbTetheringForRecovery()
     {
         _usbTetheringRecoveryInProgress = true;
-        Debug.LogWarning($"USB address {UsbTetheringLocalAddress} is missing; restarting USB tethering.");
+        _usbTetherRecoveryCount++;
+        Debug.LogWarning(
+            $"USB address {UsbTetheringLocalAddress} is missing; restarting USB tethering " +
+            $"({_usbTetherRecoveryCount}/{UsbTetherRecoveriesBeforeAdbFallback}).");
+
+        if (_usbTetherRecoveryCount > UsbTetherRecoveriesBeforeAdbFallback)
+        {
+            _usbTetheringRecoveryInProgress = false;
+            EnableAdbUsbMode(
+                "USB tether address " + UsbTetheringLocalAddress + " never appeared");
+            yield break;
+        }
+
         PXR_Enterprise.SwitchSystemFunction(
             SystemFunctionSwitchEnum.SFS_USB_TETHERING_STATIC_IP_ENABLED, SwitchEnum.S_ON);
         PXR_Enterprise.SwitchSystemFunction(
@@ -338,8 +493,21 @@ public class UIOperate : MonoBehaviour
 
     private void EnsureUsbTcpConnected()
     {
-        if (!_enterpriseServiceBound || _usbNetworkingConfigurationInProgress ||
-            _usbTetheringRecoveryInProgress || TcpHandler == null)
+        if (TcpHandler == null)
+        {
+            return;
+        }
+
+        if (_usbLinkMode == UsbLinkMode.AdbReverse)
+        {
+            EnsureAdbUsbTcpConnected();
+            return;
+        }
+
+        if (_usbLinkMode != UsbLinkMode.EnterpriseTether ||
+            !_enterpriseServiceBound ||
+            _usbNetworkingConfigurationInProgress ||
+            _usbTetheringRecoveryInProgress)
         {
             return;
         }
@@ -372,8 +540,48 @@ public class UIOperate : MonoBehaviour
                 $"Replacing non-USB TCP route: source={TcpHandler.GetSourceIP}, " +
                 $"target={TcpHandler.GetTargetIP}");
         }
-        Debug.Log($"USB auto-connect: {UsbTetheringClientAddress}:{Robot.TcpHandler.TCP_PORT}");
+        Debug.Log($"USB tether auto-connect: {UsbTetheringClientAddress}:{Robot.TcpHandler.TCP_PORT}");
         TcpConnect(UsbTetheringClientAddress);
+    }
+
+    /// <summary>
+    /// Adb Prefer USB: auto-connect loopback unless a working non-loopback LAN IP is in use.
+    /// </summary>
+    private void EnsureAdbUsbTcpConnected()
+    {
+        if (!PreferUsbEnabled)
+        {
+            return;
+        }
+
+        if (TcpHandler.State == SocketState.CONNECTING)
+        {
+            return;
+        }
+
+        // Working LAN (or any non-loopback) wins until user hits Connect / toggles USB.
+        if (TcpHandler.State == SocketState.WORKING &&
+            !UsbAdbTeleop.IsLoopback(TcpHandler.GetTargetIP))
+        {
+            return;
+        }
+
+        if (TcpHandler.State == SocketState.WORKING &&
+            UsbAdbTeleop.IsLoopback(TcpHandler.GetTargetIP))
+        {
+            return;
+        }
+
+        if (Time.realtimeSinceStartup < _nextAutoConnectTime)
+        {
+            return;
+        }
+
+        _nextAutoConnectTime = Time.realtimeSinceStartup + AutoConnectRetrySeconds;
+        Debug.Log(
+            "USB adb auto-connect: " + UsbAdbTeleop.LoopbackAddress + ":" +
+            Robot.TcpHandler.TCP_PORT);
+        TcpConnect(UsbAdbTeleop.LoopbackAddress);
     }
 
     private void SetDeviceSN(string sn)
@@ -385,7 +593,30 @@ public class UIOperate : MonoBehaviour
 
     private void OnNetShareTog(bool ison)
     {
-        Debug.Log("OnNetShareTog:" + ison);
+        if (_usbLinkMode == UsbLinkMode.AdbReverse)
+        {
+            Debug.Log("OnNetShareTog (Prefer USB / adb):" + ison);
+            PlayerPrefs.SetInt(PreferUsbPrefsKey, ison ? 1 : 0);
+            PlayerPrefs.Save();
+            if (ison)
+            {
+                LogWindow.Info(
+                    "Prefer USB on: pose " + UsbAdbTeleop.LoopbackAddress + ":" +
+                    UsbAdbTeleop.PosePort + ", camera cmd :" + UsbAdbTeleop.CameraCommandPort +
+                    " + video forward :" + UsbAdbTeleop.CameraVideoPort +
+                    " (PC-side adb reverse/forward).");
+                _nextAutoConnectTime = 0f;
+            }
+            else
+            {
+                LogWindow.Info(
+                    "Prefer USB off: use Enter IP with the PC LAN address.");
+            }
+
+            return;
+        }
+
+        Debug.Log("OnNetShareTog (USB tether):" + ison);
         if (ison)
             PXR_Enterprise.SwitchSystemFunction(SystemFunctionSwitchEnum.SFS_USB_TETHERING, SwitchEnum.S_ON);
         else

@@ -29,6 +29,13 @@ public class IpInputDialog : MonoBehaviour
         _connecting = false;
         if (TmpInput != null)
         {
+            if (string.IsNullOrWhiteSpace(TmpInput.text) &&
+                uiRobot != null &&
+                uiRobot.PreferUsbEnabled)
+            {
+                TmpInput.SetTextWithoutNotify(UsbAdbTeleop.LoopbackAddress);
+            }
+
             TmpInput.shouldHideMobileInput = false;
             TmpInput.Select();
             TmpInput.ActivateInputField();
@@ -43,16 +50,35 @@ public class IpInputDialog : MonoBehaviour
     public void OnConnectBtn()
     {
         string ip = TmpInput.text;
-        if (!IPAddress.TryParse(ip, out _))
+        if (!IPAddress.TryParse(ip, out var parsed) ||
+            parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
         {
             SetRemind(LogType.Error, "The IP format is incorrect!");
             return;
         }
 
-        SetRemind(LogType.Log, "Connecting...");
+        bool adbWired = IPAddress.IsLoopback(parsed);
+        if (adbWired)
+        {
+            LogWindow.Warn(
+                "Connecting via 127.0.0.1 (ADB reverse). " +
+                "Requires: adb reverse tcp:" + UsbAdbTeleop.PosePort +
+                " tcp:" + UsbAdbTeleop.PosePort);
+        }
+
+        SetRemind(LogType.Log, adbWired ? "Connecting (ADB wired)..." : "Connecting...");
         _connecting = true;
-        TcpHandler.Connect(ip);
         ConnectBtn.gameObject.SetActive(false);
+
+        // Keep main panel PC Service / Reconnect UI in sync (incl. USB label).
+        if (uiRobot != null)
+        {
+            uiRobot.TcpConnect(ip);
+        }
+        else
+        {
+            TcpHandler.Connect(ip);
+        }
     }
 
     private void Update()
@@ -61,7 +87,11 @@ public class IpInputDialog : MonoBehaviour
         {
             if (TcpHandler.State == SocketState.WORKING)
             {
-                uiRobot.ConnectSuccess();
+                if (uiRobot != null)
+                {
+                    uiRobot.ConnectSuccess();
+                }
+
                 gameObject.SetActive(false);
             }
             else if (TcpHandler.State == SocketState.CONNECT_ERROR || TcpHandler.State == SocketState.CLOSE)

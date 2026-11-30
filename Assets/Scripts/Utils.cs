@@ -183,6 +183,49 @@ namespace Robot
 #endif
             return PXR_Input.GetControllerDeviceType() == PXR_Input.ControllerDevice.PICO_4U;
         }
+
+        /// <summary>
+        /// True for Pico 4UE / Swan / Enterprise SKUs that support USB shared-network
+        /// (192.168.10.x). Consumer Pico 4 Ultra should use adb Prefer USB instead.
+        /// Detection prefers Build.PRODUCT / deviceModel markers; enterprise wins over ultra.
+        /// </summary>
+        public static bool SupportsEnterpriseUsbTether()
+        {
+            string product = string.Empty;
+            try
+            {
+                product = PXR_System.GetProductName() ?? string.Empty;
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("GetProductName failed: " + e.Message);
+            }
+
+            string model = SystemInfo.deviceModel ?? string.Empty;
+            string hay = (product + " | " + model).ToLowerInvariant();
+            Debug.Log("USB SKU probe: product='" + product + "' model='" + model + "'");
+
+            // Professional / 4UE / Swan → keep USB tether path.
+            if (hay.Contains("enterprise") ||
+                hay.Contains("swan") ||
+                hay.Contains("4ue") ||
+                hay.Contains("4 ue"))
+            {
+                return true;
+            }
+
+            // Consumer Pico 4 Ultra (and editor stub IsPico4U) → Quest-style adb Prefer USB.
+            if (hay.Contains("ultra") ||
+                hay.Contains("pico4u") ||
+                hay.Contains("pico 4u") ||
+                IsPico4U())
+            {
+                return false;
+            }
+
+            // Unknown: attempt enterprise tether (existing behavior + recovery fallback).
+            return true;
+        }
         
         public static void WriteLog(string tag, string msg)
         {

@@ -183,6 +183,7 @@ public partial class UICameraCtrl : MonoBehaviour
 
     public void RequestCameraStream(string ip)
     {
+        ip = UsbAdbTeleop.ResolvePcHost(ip);
         if (listenBtn == null || !listenBtn.On || string.IsNullOrWhiteSpace(ip))
         {
             LogWindow.Warn("Camera/audio request ignored because Listen is off or the operator IP is empty.");
@@ -290,7 +291,15 @@ public partial class UICameraCtrl : MonoBehaviour
             yield break;
         }
 
-        var localIP = Utils.GetLocalIPv4();
+        // USB adb: embed 127.0.0.1 so PC pushes video via adb forward :12345.
+        // Wi‑Fi: embed headset LAN IP for PC → headset return path.
+        var callbackIp = UsbAdbTeleop.ResolveHeadsetCallbackIp(ip);
+        if (callbackIp == "Not found" || string.IsNullOrEmpty(callbackIp))
+        {
+            LogWindow.Error("Could not resolve headset callback IP for video return path.");
+            cameraRequestCoroutine = null;
+            yield break;
+        }
 
         // Send request to the server
         var customConfig = CameraRequestSerializer.FromCameraParameters(
@@ -298,9 +307,16 @@ public partial class UICameraCtrl : MonoBehaviour
             0,
             2, // (int)PXRCaptureRenderMode.PXRCapture_RenderMode_3D
             VideoSourceConfigManager.Instance.CurrentVideoSource.camera,
-            localIP, // local ip
+            callbackIp,
             streamingPort);
 
+        LogWindow.Info(
+            "Remote Vision: command→" + ip + ":" +
+            (tcpManager != null ? tcpManager.port : 13579) +
+            ", video←" + callbackIp + ":" + streamingPort +
+            (UsbAdbTeleop.IsLoopback(ip)
+                ? " (USB: need adb forward tcp:" + streamingPort + ")"
+                : " (Wi‑Fi / tether)"));
         LogWindow.Info("Requesting camera stream with config: " + customConfig.ToString());
 
         var data = CameraRequestSerializer.Serialize(customConfig);

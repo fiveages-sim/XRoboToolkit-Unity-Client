@@ -91,7 +91,13 @@ public class CameraSendInputDialog : MonoBehaviour
         // An inactive scene object may not have run Awake yet. Activate it before
         // restoring colors or resolving the optional Remind label.
         gameObject.SetActive(true);
-        TmpInput.SetTextWithoutNotify(RemoteVisionAddressStore.Load(videoSourceName));
+        string saved = RemoteVisionAddressStore.Load(videoSourceName);
+        if (string.IsNullOrEmpty(saved))
+        {
+            saved = UsbAdbTeleop.DefaultCameraHostHint ?? string.Empty;
+        }
+
+        TmpInput.SetTextWithoutNotify(saved);
         ClearValidationError();
         TmpInput.Select();
         TmpInput.ActivateInputField();
