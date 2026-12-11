@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
 
@@ -7,6 +8,10 @@ using UnityEngine.UI;
 /// equirectangular skybox. The panoramic mode never fabricates a panorama from
 /// a flat camera; it is enabled only when the operator explicitly advertises
 /// equirectangular projection metadata.
+///
+/// Main.unity uses separate LeftCamera / RightCamera objects (Camera.main is
+/// only the left eye). Apply/restore Skybox clear flags on every eye camera
+/// under that rig so both eyes render the panorama.
 /// </summary>
 public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
 {
@@ -21,8 +26,8 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
     private RawImage flatImage;
     private Material panoramaMaterial;
     private Material previousSkybox;
-    private Camera targetCamera;
-    private CameraClearFlags previousClearFlags;
+    private Camera[] targetCameras;
+    private CameraClearFlags[] previousClearFlags;
     private bool panoramaApplied;
     private bool flatImageStateCaptured;
     private bool flatImageWasEnabled;
@@ -132,10 +137,122 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         {
             flatImage = remoteWindow.RemoteCameraImage;
         }
-        if (targetCamera == null)
+        if (targetCameras == null || targetCameras.Length == 0 || AnyMissingCamera(targetCameras))
         {
-            targetCamera = Camera.main;
+            targetCameras = CollectEyeCameras(Camera.main);
         }
+    }
+
+    private static bool AnyMissingCamera(Camera[] cameras)
+    {
+        if (cameras == null)
+        {
+            return true;
+        }
+        for (int i = 0; i < cameras.Length; i++)
+        {
+            if (cameras[i] == null)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Camera.main is LeftCamera (MainCamera tag). RightCamera is a sibling with
+    /// stereoTargetEye=Right under the same XR rig parent.
+    /// </summary>
+    private static Camera[] CollectEyeCameras(Camera main)
+    {
+        var cameras = new List<Camera>();
+        if (main != null)
+        {
+            cameras.Add(main);
+        }
+
+        Transform root = main != null ? main.transform.parent : null;
+        if (root != null)
+        {
+            foreach (Camera cam in root.GetComponentsInChildren<Camera>(true))
+            {
+                if (cam == null || cam == main || !cam.enabled)
+                {
+                    continue;
+                }
+                if (cam.stereoTargetEye == StereoTargetEyeMask.Left ||
+                    cam.stereoTargetEye == StereoTargetEyeMask.Right)
+                {
+                    cameras.Add(cam);
+                }
+            }
+        }
+
+        if (cameras.Count == 0 && Camera.main != null)
+        {
+            cameras.Add(Camera.main);
+        }
+        return cameras.ToArray();
+    }
+
+    private void CaptureAndApplySkyboxClearFlags()
+    {
+        if (targetCameras == null || targetCameras.Length == 0)
+        {
+            return;
+        }
+
+        previousClearFlags = new CameraClearFlags[targetCameras.Length];
+        for (int i = 0; i < targetCameras.Length; i++)
+        {
+            Camera cam = targetCameras[i];
+            if (cam == null)
+            {
+                continue;
+            }
+            previousClearFlags[i] = cam.clearFlags;
+            cam.clearFlags = CameraClearFlags.Skybox;
+        }
+    }
+
+    private void EnsureSkyboxClearFlags()
+    {
+        if (targetCameras == null)
+        {
+            return;
+        }
+        for (int i = 0; i < targetCameras.Length; i++)
+        {
+            Camera cam = targetCameras[i];
+            if (cam != null && cam.clearFlags != CameraClearFlags.Skybox)
+            {
+                cam.clearFlags = CameraClearFlags.Skybox;
+            }
+        }
+    }
+
+    private void RestoreEyeCameraClearFlags()
+    {
+        if (targetCameras == null || previousClearFlags == null)
+        {
+            return;
+        }
+        int count = Math.Min(targetCameras.Length, previousClearFlags.Length);
+        for (int i = 0; i < count; i++)
+        {
+            Camera cam = targetCameras[i];
+            if (cam != null)
+            {
+                cam.clearFlags = previousClearFlags[i];
+            }
+        }
+        previousClearFlags = null;
+    }
+
+    private void ClearEyeCameraState()
+    {
+        targetCameras = null;
+        previousClearFlags = null;
     }
 
     private void Update()
@@ -151,6 +268,9 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         }
         // Keep skybox sticky: suppress flat RawImage / LE/RE that would cause
         // mesh flicker when other paths briefly fight the panorama session.
+        // Also re-assert Skybox on every eye camera — Main.ApplyPassthroughBackground
+        // and pause/resume can reset Camera.main.clearFlags to SolidColor.
+        EnsureSkyboxClearFlags();
         if (flatImage != null && flatImage.enabled)
         {
             flatImage.enabled = false;
@@ -190,16 +310,16 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         if (!panoramaApplied)
         {
             previousSkybox = RenderSettings.skybox;
-            if (targetCamera != null)
-            {
-                previousClearFlags = targetCamera.clearFlags;
-                targetCamera.clearFlags = CameraClearFlags.Skybox;
-            }
+            CaptureAndApplySkyboxClearFlags();
             if (flatImage != null)
             {
                 flatImageWasEnabled = flatImage.enabled;
                 flatImageStateCaptured = true;
             }
+        }
+        else
+        {
+            EnsureSkyboxClearFlags();
         }
         if (panoramaMaterial == null)
         {
@@ -231,8 +351,12 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         {
             ApplyTexture(texture);
         }
-        CrashProbe.Breadcrumb("projection_renderer.panorama_applied", stereoLayout);
-        Debug.Log($"Remote video projection=equirectangular layout={stereoLayout}");
+        int eyeCount = targetCameras != null ? targetCameras.Length : 0;
+        CrashProbe.Breadcrumb(
+            "projection_renderer.panorama_applied",
+            $"{stereoLayout} eyes={eyeCount}");
+        Debug.Log(
+            $"Remote video projection=equirectangular layout={stereoLayout} eyes={eyeCount}");
     }
 
     private void ApplyTexture(Texture texture)
@@ -288,10 +412,7 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
             {
                 RenderSettings.skybox = previousSkybox;
             }
-            if (targetCamera != null)
-            {
-                targetCamera.clearFlags = previousClearFlags;
-            }
+            RestoreEyeCameraClearFlags();
             panoramaApplied = false;
         }
 
@@ -322,10 +443,7 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
             {
                 RenderSettings.skybox = previousSkybox;
             }
-            if (targetCamera != null)
-            {
-                targetCamera.clearFlags = previousClearFlags;
-            }
+            RestoreEyeCameraClearFlags();
             panoramaApplied = false;
         }
 
@@ -357,7 +475,7 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         }
         appliedTexture = null;
         previousSkybox = null;
-        targetCamera = null;
+        ClearEyeCameraState();
     }
 
     /// <summary>
@@ -380,10 +498,7 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
             {
                 RenderSettings.skybox = previousSkybox;
             }
-            if (targetCamera != null)
-            {
-                targetCamera.clearFlags = previousClearFlags;
-            }
+            RestoreEyeCameraClearFlags();
         }
 
         if (flatImage != null)
@@ -404,7 +519,7 @@ public sealed class RemoteVideoProjectionRenderer : MonoBehaviour
         }
         appliedTexture = null;
         previousSkybox = null;
-        targetCamera = null;
+        ClearEyeCameraState();
     }
 
     /// <summary>
